@@ -8,6 +8,8 @@ import { conceptScores, type Ev } from "@/lib/acumen";
 import { researchedOn } from "@/lib/researchedAt";
 import { fetchPrices, type PriceSeries } from "@/lib/stock";
 import Plays from "./Plays";
+import PlanExport from "./PlanExport";
+import { buildPlanMarkdown, planFilename } from "@/lib/planMarkdown";
 
 // Print-friendly inline-SVG sparkline (no client JS — renders in Save-as-PDF).
 function Sparkline({ s }: { s: PriceSeries }) {
@@ -124,6 +126,20 @@ export default async function PlanPage({ params }: { params: Promise<{ entityId:
       ? <a href={url} target="_blank" rel="noreferrer" style={{ fontSize: 10.5, color: "var(--blue)", fontWeight: 700 }}>source ↗</a>
       : null;
 
+  // Serialised from the same objects the page renders, so the export cannot
+  // drift from the screen.
+  const planMd = buildPlanMarkdown({
+    name: ent.canonical_name,
+    ticker: ent.ticker, tier: (ent as any).data_tier, hqState: ent.hq_state,
+    entityType: (ent as any).entity_type, employees: (ent as any).employees,
+    preparedOn: dateStr, period, facts,
+    locus, decisionNote: (ent as any).decision_note, decisionSource: (ent as any).decision_source,
+    peer: peer ? { name: peer.name, ticker: peer.ticker, similarity: peer.similarity } : null,
+    people: ((people ?? []) as any[]).map((x) => ({ name: x.name, title: x.title, role_tag: x.role_tag })),
+    priorities: prio, risks: risk, dockets: dock, business: biz,
+    hiring, comp, stack, fleet, muni, inferred,
+  });
+
   const Sig = ({ label, val }: { label: string; val: string }) => (
     <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px", textAlign: "center" }}>
       <div style={{ fontSize: 16, fontWeight: 800 }}>{val}</div>
@@ -133,9 +149,10 @@ export default async function PlanPage({ params }: { params: Promise<{ entityId:
 
   return (
     <main className="container" style={{ maxWidth: 720, paddingBottom: 60 }}>
-      <div className="noprint" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "8px 0 14px" }}>
+      <div className="noprint" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "8px 0 10px" }}>
         <Link href="/territory" style={{ fontSize: 13 }}>← Accounts</Link>
       </div>
+      <PlanExport markdown={planMd} filename={planFilename(ent.canonical_name)} accountName={ent.canonical_name} />
 
       <div style={{ borderBottom: "3px solid var(--red)", paddingBottom: 10, marginBottom: 16 }}>
         <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: ".8px", color: "var(--muted)" }}>Account Plan</div>
@@ -595,7 +612,20 @@ export default async function PlanPage({ params }: { params: Promise<{ entityId:
       <style>{`
         .plabel{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:#8A7E6E;margin-bottom:4px}
         .pblock{break-inside:avoid;page-break-inside:avoid}
-        @media print{h2{break-after:avoid;page-break-after:avoid}}
+        /* The plan owns its own print rules. They used to live in Plays.tsx, a
+           child component — which worked only for as long as that child kept
+           rendering, and silently took the whole print stylesheet with it if it
+           ever became conditional. */
+        @media print{
+          .noprint,.appbar,.nav{display:none !important}
+          body{background:#fff}
+          main.container{max-width:none !important;padding:0 !important}
+          h2{break-after:avoid;page-break-after:avoid}
+          /* Print the destination of every source link: on paper or in a PDF a
+             bare "source" is unverifiable, which defeats the point of carrying
+             citations at all. */
+          a[href^="http"]::after{content:" (" attr(href) ")";font-size:9px;color:#555;word-break:break-all}
+        }
       `}</style>
     </main>
   );
