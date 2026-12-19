@@ -1,12 +1,24 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { costOf } from "@/lib/researchTasks";
 import { NextResponse } from "next/server";
 
-// Daily industry-news sweep (SPEC 7c buying-signal feed, industry-wide layer):
-// one web-search batch per day gathering utility/power-sector news — capital
-// projects, data-center load growth, regulatory (FERC/EEI/PUC), rates, M&A.
-// Cost-controlled: a single research call; results dedupe on source_url.
+// Industry-news sweep (SPEC 7c buying-signal feed, industry-wide layer):
+// one web-search batch gathering utility/power-sector news — capital projects,
+// data-center load growth, regulatory (FERC/EEI/PUC), rates, M&A.
+//
+// ON DEMAND ONLY. This used to run on a daily Vercel cron, which meant it
+// billed the API every single day whether or not anyone opened the app —
+// roughly $6-12/month of spend nobody asked for. The cron is gone; an admin
+// presses Refresh on /signals (POST below) and the sweep runs then. The GET
+// handler stays for manual/CLI runs with the cron secret.
 export const maxDuration = 300;
+// Two taps a minute apart would buy the same news twice. The sweep is the
+// priciest thing a single button can trigger, so it declines to run again
+// inside the cooldown rather than trusting the disabled state of a button.
+const COOLDOWN_MIN = 10;
+const LAST_RUN_KEY = "news_sweep_last_run";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const NEWS_SCHEMA = {
   type: "object", additionalProperties: false,
@@ -55,7 +67,13 @@ const RSS_SCHEMA = {
   required: ["items"],
 };
 
-async function harvestAccountNews(client: Anthropic, admin: ReturnType<typeof createAdminClient>) {
+type Usage = { model: string; input: number; output: number; searches: number };
+const u = (model: string, usage: any): Usage => ({
+  model, input: usage?.input_tokens ?? 0, output: usage?.output_tokens ?? 0,
+  searches: usage?.server_tool_use?.web_search_requests ?? 0,
+});
+
+async function harvestAccountNews(client: Anthropic, admin: ReturnType<typeof createAdminClient>, usage: Usage[]) {
   const { data: accts } = await admin.from("accounts").select("entity:entities(id, canonical_name)").not("entity_id", "is", null);
   const ents = [...new Map(((accts ?? []) as any[]).filter((a) => a.entity).map((a) => [a.entity.id, a.entity])).values()].slice(0, 60);
   if (!ents.length) return { scanned: 0, kept: 0 };
@@ -100,6 +118,7 @@ async function harvestAccountNews(client: Anthropic, admin: ReturnType<typeof cr
       "category: best fit. summary: one factual sentence from the headline (<=25 words, no speculation beyond it).",
     messages: [{ role: "user", content: listing }],
   });
+  usage.push(u("claude-sonnet-5", res.usage));
   const text = res.content.filter((b) => b.type === "text").map((b) => (b as any).text).join("");
   const verdicts = (JSON.parse(text).items ?? []) as { idx: number; keep: boolean; category: string; summary: string }[];
 
@@ -116,18 +135,13 @@ async function harvestAccountNews(client: Anthropic, admin: ReturnType<typeof cr
   return { scanned: ents.length, kept };
 }
 
-export async function GET(request: Request) {
-  const auth = request.headers.get("authorization") || "";
-  if (!process.env.CRON_SECRET || auth !== `Bearer ${process.env.CRON_SECRET}`) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-  if (!process.env.ANTHROPIC_API_KEY) return NextResponse.json({ error: "No API key" }, { status: 500 });
-
+async function sweep() {
   const client = new Anthropic();
+  const usage: Usage[] = [];
   // Account-level harvest first — fast and bounded, so the slower web sweep
   // can never starve it of the 300s budget.
   let accountNews: { scanned: number; kept: number } | null = null;
-  try { accountNews = await harvestAccountNews(client, createAdminClient()); } catch (e) { accountNews = { scanned: -1, kept: 0 }; console.error("harvest:", (e as Error).message); }
+  try { accountNews = await harvestAccountNews(client, createAdminClient(), usage); } catch (e) { accountNews = { scanned: -1, kept: 0 }; console.error("harvest:", (e as Error).message); }
   try {
     // 1) One efficient research pass. HARD search cap: a single broad query's
     //    result list already names many stories with URLs; more searches risk
@@ -145,8 +159,9 @@ export async function GET(request: Request) {
           "Only include items citable with a URL from your results.",
       }],
     });
+    usage.push(u("claude-sonnet-5", research.usage));
     const notes = research.content.filter((b) => b.type === "text").map((b) => (b as any).text).join("\n").trim();
-    if (!notes) return NextResponse.json({ error: "empty research" }, { status: 502 });
+    if (!notes) return { error: "empty research", status: 502, accountNews, cost: costOf(usage) };
 
     // 2) Structure (Sonnet — extraction is easy; speed matters inside the 300s cap).
     const extract = await client.messages.create({
@@ -158,6 +173,7 @@ export async function GET(request: Request) {
         "companies = comma-separated company/organization names mentioned (use common names, e.g. 'Duke Energy, Amazon'). published = YYYY-MM-DD if known else ''.",
       messages: [{ role: "user", content: `Research notes:\n\n${notes.slice(0, 20000)}` }],
     });
+    usage.push(u("claude-sonnet-5", extract.usage));
     const text = extract.content.filter((b) => b.type === "text").map((b) => (b as any).text).join("");
     // Freshness gate: search results love resurfacing evergreen old articles —
     // drop anything with a publish date older than 21 days at the door.
@@ -176,9 +192,51 @@ export async function GET(request: Request) {
       });
       if (!error) inserted++; // unique(source_url) silently skips repeats
     }
-    return NextResponse.json({ found: items.length, inserted, accountNews });
+    return { found: items.length, inserted, accountNews, cost: costOf(usage) };
   } catch (e) {
     const msg = e instanceof Anthropic.APIError ? `${e.status}: ${e.message}` : (e as Error).message;
-    return NextResponse.json({ error: msg, accountNews }, { status: 502 });
+    return { error: msg, status: 502, accountNews, cost: costOf(usage) };
   }
+}
+
+// Stamp the run BEFORE the model calls, not after: two taps that arrive
+// together would otherwise both pass the cooldown check and both bill.
+async function claimSlot(admin: ReturnType<typeof createAdminClient>) {
+  const { data } = await admin.from("app_settings").select("value").eq("key", LAST_RUN_KEY).maybeSingle();
+  const last = data?.value ? +new Date(data.value) : 0;
+  const waitMs = last + COOLDOWN_MIN * 60_000 - Date.now();
+  if (waitMs > 0) return Math.ceil(waitMs / 60_000);
+  await admin.from("app_settings").upsert({ key: LAST_RUN_KEY, value: new Date().toISOString(), updated_at: new Date().toISOString() });
+  return 0;
+}
+
+// Manual refresh from the Signal feed. Admin-only: one tap spends real money
+// on the whole tenant's behalf, so it is not a rep-level control.
+export async function POST() {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Not signed in" }, { status: 401 });
+  const { data: me } = await supabase.from("users").select("role").eq("id", user.id).maybeSingle();
+  if (me?.role !== "admin") return NextResponse.json({ error: "Admins only" }, { status: 403 });
+  if (!process.env.ANTHROPIC_API_KEY) return NextResponse.json({ error: "ANTHROPIC_API_KEY is not set on the server." }, { status: 500 });
+
+  const admin = createAdminClient();
+  const waitMin = await claimSlot(admin);
+  if (waitMin > 0) {
+    return NextResponse.json({ error: `Just refreshed — try again in ${waitMin} minute${waitMin === 1 ? "" : "s"}.` }, { status: 429 });
+  }
+  const r = await sweep();
+  return NextResponse.json(r, { status: (r as any).status ?? 200 });
+}
+
+// Manual/CLI run with the cron secret. No schedule points here any more.
+export async function GET(request: Request) {
+  const auth = request.headers.get("authorization") || "";
+  if (!process.env.CRON_SECRET || auth !== `Bearer ${process.env.CRON_SECRET}`) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!process.env.ANTHROPIC_API_KEY) return NextResponse.json({ error: "No API key" }, { status: 500 });
+  await createAdminClient().from("app_settings").upsert({ key: LAST_RUN_KEY, value: new Date().toISOString(), updated_at: new Date().toISOString() });
+  const r = await sweep();
+  return NextResponse.json(r, { status: (r as any).status ?? 200 });
 }

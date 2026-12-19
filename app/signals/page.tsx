@@ -5,6 +5,7 @@ import Shell from "@/components/Shell";
 import { classifyFiling, SUGGESTED_MOVE } from "@/lib/signalTypes";
 import DraftOutreach from "@/components/DraftOutreach";
 import WhatChanged from "@/components/WhatChanged";
+import RefreshNews from "./RefreshNews";
 
 // Buying-signal feed (SPEC 7c): classified SEC events for the accounts in the
 // book — earnings, exec changes, M&A, financings — each with a suggested move.
@@ -35,7 +36,7 @@ export default async function SignalsPage({ searchParams }: { searchParams: Prom
   const allCount = ((accts ?? []) as any[]).length;
 
   const since = new Date(Date.now() - 60 * 24 * 3600 * 1000).toISOString().slice(0, 10);
-  const [{ data: events }, { data: news }, { data: bookEnts }] = await Promise.all([
+  const [{ data: events }, { data: news }, { data: bookEnts }, { data: lastSweep }] = await Promise.all([
     entityIds.length
       ? supabase.from("filing_events")
           .select("id, form, filed, items, label, accession, entity:entities(id, canonical_name, ticker, cik)")
@@ -46,6 +47,7 @@ export default async function SignalsPage({ searchParams }: { searchParams: Prom
     // the 30-day freshness filter below governs what's shown.
     supabase.from("news_items").select("*").order("created_at", { ascending: false }).limit(400),
     entityIds.length ? supabase.from("entities").select("id, canonical_name, ticker").in("id", entityIds) : Promise.resolve({ data: [] as any[] }),
+    supabase.from("app_settings").select("value").eq("key", "news_sweep_last_run").maybeSingle(),
   ]);
 
   // Only show recent stories: by publish date when we have one, else by when
@@ -90,7 +92,9 @@ export default async function SignalsPage({ searchParams }: { searchParams: Prom
       <h1>Signal <span style={{ color: "var(--red)" }}>feed</span></h1>
       <p style={{ color: "var(--ink2)", fontSize: 13, marginTop: 0 }}>
         What's happening at your accounts — earnings, executive changes, deals, and financings from SEC filings, checked daily.
+        Industry and per-account news is swept on demand{isAdmin ? "" : " by an admin"}, so it only costs when you ask for it.
       </p>
+      {isAdmin && <RefreshNews lastRun={(lastSweep as any)?.value ?? null} />}
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, margin: "4px 0 8px" }}>
         <div className="sigttl" style={{ margin: 0 }}>📁 {scope === "mine" ? "My accounts" : "Team book"} · {scope === "mine" ? mineCount : allCount}</div>
@@ -165,7 +169,7 @@ export default async function SignalsPage({ searchParams }: { searchParams: Prom
       <div className="sigttl" style={{ marginTop: 26 }}>🏭 Across the industry</div>
       {industryNews.length === 0 && (
         <div className="card" style={{ fontSize: 13, color: "var(--ink2)" }}>
-          The industry sweep runs daily — capital projects, data-center deals, regulatory moves. First items appear after the next run.
+          The industry sweep — capital projects, data-center deals, regulatory moves — runs when you ask for it.{isAdmin ? " Press Refresh news above." : " Ask an admin to refresh."}
         </div>
       )}
       {industryNews.slice(0, 60).map((n: any) => {
@@ -194,7 +198,7 @@ export default async function SignalsPage({ searchParams }: { searchParams: Prom
         <p style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>Showing the 60 most recent · older items age out after 30 days.</p>
       )}
       <p style={{ fontSize: 11, color: "var(--muted)", marginTop: 12 }}>
-        Sources: SEC EDGAR filings + daily per-account news harvest + industry web sweep · verify before acting.
+        Sources: SEC EDGAR filings (checked daily) + per-account news harvest and industry web sweep (on demand) · verify before acting.
       </p>
       <style>{`
         .sigttl{font-size:11px;font-weight:700;color:#8A7E6E;text-transform:uppercase;letter-spacing:.6px;margin:18px 0 8px}
